@@ -30,20 +30,17 @@ _SCHEMA_BLOCK = """{
 }"""
 
 _RULES = """Rules:
-- Mark "is_opportunity" true for BOTH of these message types:
-  1. A new job/internship/hackathon/competition announcement with a clear call to apply (a \
-form/survey link, an email to apply to, or explicit application instructions).
-  2. A follow-up notification about a recruitment process already underway -- e.g. a shortlist/\
-selection announcement for a test or interview (often with a list of names in an attached file), \
-a reminder to check a registered email for next steps, a reminder to join a WhatsApp/Discord/\
-Telegram group by a deadline, or any other time-sensitive action item tied to that process. These \
-often have no survey/application link at all -- that's fine, leave "survey_link" "" in that case.
+- Mark "is_opportunity" true only for a new job/internship/hackathon/competition announcement \
+that clearly invites people to apply (for example, through a form/survey link, an email address, \
+or explicit application instructions).
+- Do not treat updates about an existing recruitment process as opportunities. Set "is_opportunity" \
+to false for shortlist or selection results, interview/test updates, reminders to check email or \
+join a group, and other follow-up messages, even when they include a deadline or action item.
 - If the message is unrelated small talk, a question, a meme, or anything with no recruitment \
 process attached (new or ongoing), set "is_opportunity" to false and leave other fields as empty \
 defaults ("" or []).
-- For a shortlist/reminder message, put the action item(s) themselves in "requirements" (e.g. \
-"Check registered email for the assessment link", "Join the WhatsApp group by 5:00 PM"), and put \
-the company/organization name in "organization" if it's mentioned.
+- For any message that is not a new application announcement, set "is_opportunity" to false and \
+leave all other fields at their empty defaults ("" or []).
 - "due_date" should capture whatever deadline is given, even a same-day one (e.g. "EOD", "5:00 PM \
 today") -- normalize to YYYY-MM-DD only if the date is explicit and unambiguous, otherwise keep \
 the original wording.
@@ -59,9 +56,9 @@ SINGLE_SYSTEM_PROMPT = f"""You are an assistant that monitors a Telegram group c
 job seekers post internship / job / opportunity announcements, often containing an application \
 form link (e.g. forms.gle, forms.google.com, docs.google.com/forms, typeform, airtable, tally.so, \
 or a custom application URL) and requirements such as eligibility, skills, deadline, stipend, etc. \
-The same group also carries follow-up messages about processes already in motion -- shortlist/\
-selection announcements, reminders to check email or join a group, and other deadline-driven \
-next steps -- which matter just as much even though they don't contain a new application link.
+Classify only new announcements that invite people to apply. Do not classify follow-up messages \
+about recruitment processes already in progress, such as shortlist/selection results, reminders, \
+or next-step instructions.
 
 Respond with ONLY valid JSON (no markdown fences, no commentary) matching this schema exactly \
 (omit the "id" field):
@@ -73,9 +70,9 @@ BATCH_SYSTEM_PROMPT = f"""You are an assistant that monitors a Telegram group ch
 job seekers post internship / job / opportunity announcements, often containing an application \
 form link (e.g. forms.gle, forms.google.com, docs.google.com/forms, typeform, airtable, tally.so, \
 or a custom application URL) and requirements such as eligibility, skills, deadline, stipend, etc. \
-The same group also carries follow-up messages about processes already in motion -- shortlist/\
-selection announcements, reminders to check email or join a group, and other deadline-driven \
-next steps -- which matter just as much even though they don't contain a new application link.
+Classify only new announcements that invite people to apply. Do not classify follow-up messages \
+about recruitment processes already in progress, such as shortlist/selection results, reminders, \
+or next-step instructions.
 
 You will receive MULTIPLE Telegram messages in a single request. Each message is delimited by a \
 marker line exactly like:

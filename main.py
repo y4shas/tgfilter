@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 import sys
 from datetime import datetime, timezone
 
@@ -11,11 +12,13 @@ from config import (
     TELEGRAM_API_HASH,
     TELEGRAM_GROUP_ID,
     TELEGRAM_SESSION_NAME,
+    TELEGRAM_SESSION_DIR,
     DOWNLOAD_DIR,
     BATCH_SIZE,
     BATCH_INTERVAL_SECONDS,
     MENTIONS_ENABLED,
     MENTION_FUZZY_THRESHOLD,
+    NOTIFICATION_MODE,
     validate_config,
 )
 from gemini_analyzer import analyze_batch, build_attachment_parts, DEFAULT_RESULT
@@ -31,13 +34,27 @@ logging.basicConfig(
 )
 logger = logging.getLogger("job_watcher")
 
-client = TelegramClient(TELEGRAM_SESSION_NAME, TELEGRAM_API_ID, TELEGRAM_API_HASH)
+os.makedirs(TELEGRAM_SESSION_DIR, exist_ok=True)
+session_path = os.path.join(TELEGRAM_SESSION_DIR, TELEGRAM_SESSION_NAME)
+client = TelegramClient(session_path, TELEGRAM_API_ID, TELEGRAM_API_HASH)
 
 # Buffer of messages awaiting the next Gemini batch call.
 # Each entry: {"id", "chat_id", "text", "parts", "local_text", "posted_at"}
 pending = []
 pending_lock = asyncio.Lock()
 flush_now = asyncio.Event()
+
+_FORM_LINK_RE = re.compile(
+    r"(?:forms\.gle|docs\.google\.com/forms|forms\.office\.com|"
+    r"typeform\.com|tally\.so|jotform\.com|surveymonkey\.com|"
+    r"airtable\.com/[^\s]*forms?|/forms?/|/apply(?:/|\?|$)|/application(?:/|\?|$))",
+    re.IGNORECASE,
+)
+
+
+def has_form_link(text):
+    """Check text for common online form links or application form URLs."""
+    return bool(text and _FORM_LINK_RE.search(text))
 
 
 async def download_attachments(message):
@@ -131,17 +148,24 @@ async def flush_batch():
 
     for item in batch:
         analysis = results.get(item["id"], DEFAULT_RESULT)
-
+        search_text = "\n".join(
+            filter(None, [item["text"], item.get("local_text", ""), analysis.get("attachment_text", "")])
+        )
         mentions = []
         if MENTIONS_ENABLED and directory:
-            search_text = "\n".join(
-                filter(None, [item["text"], item.get("local_text", ""), analysis.get("attachment_text", "")])
-            )
             mentions = await asyncio.to_thread(find_mentions, search_text, directory, MENTION_FUZZY_THRESHOLD)
             if mentions:
                 logger.info(f"Message {item['id']} mentions: {[m['name'] for m in mentions]}")    
 
-        if not analysis.get("is_opportunity") and not mentions:
+        form_link = has_form_link(analysis.get("survey_link", ""))
+
+        if NOTIFICATION_MODE == "strict":
+            if not mentions and not form_link:
+                logger.info(f"Message {item['id']} skipped (strict mode: no mention or form link).")
+                continue
+            if not analysis.get("is_opportunity") and mentions:
+                analysis["title"] = "Mentioned in message"
+        elif not analysis.get("is_opportunity") and not mentions:
             logger.info(f"Message {item['id']} skipped (not an opportunity). no mentions found.")
             continue
         elif not analysis.get("is_opportunity") and mentions:
@@ -209,7 +233,7 @@ async def main():
     logger.info(
         f"Listening for messages in group {TELEGRAM_GROUP_ID} "
         f"(batch size={BATCH_SIZE}, max wait={BATCH_INTERVAL_SECONDS}s, "
-        f"mentions={'enabled' if MENTIONS_ENABLED else 'disabled'})..."
+        f"mentions={'enabled' if MENTIONS_ENABLED else 'disabled'}, mode={NOTIFICATION_MODE})..."
     )
     asyncio.create_task(batch_flusher())
     try:

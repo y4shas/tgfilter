@@ -220,7 +220,31 @@ __marimo__/
 
 downloads/
 
-*.session
 *.xlsx
 *.docx
 
+# Local environment, test/debug artifacts, and sensitive credentials
+.env.*
+!.env.example
+*.prompts-backup
+*.session
+debug_message.py
+debug_output/
+
+# Credential and private key files
+secrets/
+credentials/
+.aws/
+.ssh/
+.netrc
+credentials.*
+*_credentials.*
+*service-account*.json
+secret.*
+*_secret.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.keystore
+*.jks

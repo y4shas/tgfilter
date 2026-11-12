@@ -135,3 +135,6 @@ def get_directory(force_refresh: bool = False):
             logger.warning("Notion directory fetch returned nothing; keeping previous cache.")
     return _cache["entries"]
 
+
+if __name__=="__main__":
+    print(get_directory(force_refresh=True))

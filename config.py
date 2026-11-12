@@ -7,11 +7,16 @@ TELEGRAM_API_ID = int(os.getenv("TELEGRAM_API_ID", "0"))
 TELEGRAM_API_HASH = os.getenv("TELEGRAM_API_HASH", "")
 TELEGRAM_GROUP_ID = int(os.getenv("TELEGRAM_GROUP_ID", "0"))
 TELEGRAM_SESSION_NAME = os.getenv("TELEGRAM_SESSION_NAME", "job_opportunities_session")
+TELEGRAM_SESSION_DIR = os.getenv("TELEGRAM_SESSION_DIR", ".")
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
 
 DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "")
+
+# Notification policy: "opportunities" preserves the usual opportunity/mention alerts;
+# "strict" sends only when a directory mention or a form link is found.
+NOTIFICATION_MODE = os.getenv("NOTIFICATION_MODE", "opportunities").strip().lower()
 
 DOWNLOAD_DIR = os.getenv("DOWNLOAD_DIR", "downloads")
 
@@ -48,4 +53,8 @@ def validate_config():
         raise EnvironmentError(
             f"Missing required .env variables: {', '.join(missing)}. "
             "Copy .env.example to .env and fill these in."
+        )
+    if NOTIFICATION_MODE not in {"opportunities", "strict"}:
+        raise EnvironmentError(
+            "NOTIFICATION_MODE must be either 'opportunities' or 'strict'."
         )

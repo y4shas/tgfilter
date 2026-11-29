@@ -19,10 +19,11 @@ from config import (
     MENTIONS_ENABLED,
     MENTION_FUZZY_THRESHOLD,
     NOTIFICATION_MODE,
+    DISCORD_BOT_TOKEN,
     validate_config,
 )
 from gemini_analyzer import analyze_batch, build_attachment_parts, DEFAULT_RESULT
-from discord_notifier import send_notification
+from discord_notifier import DiscordNotifier, match_followed_company
 
 if MENTIONS_ENABLED:
     from notion_directory import get_directory
@@ -37,6 +38,7 @@ logger = logging.getLogger("job_watcher")
 os.makedirs(TELEGRAM_SESSION_DIR, exist_ok=True)
 session_path = os.path.join(TELEGRAM_SESSION_DIR, TELEGRAM_SESSION_NAME)
 client = TelegramClient(session_path, TELEGRAM_API_ID, TELEGRAM_API_HASH)
+discord_bot = DiscordNotifier()
 
 # Buffer of messages awaiting the next Gemini batch call.
 # Each entry: {"id", "chat_id", "text", "parts", "local_text", "posted_at"}
@@ -148,16 +150,52 @@ async def flush_batch():
 
     for item in batch:
         analysis = results.get(item["id"], DEFAULT_RESULT)
+
+        if analysis.get("is_follow_up"):
+            company = await asyncio.to_thread(
+                match_followed_company, discord_bot.store, analysis.get("organization")
+            )
+            if not company:
+                logger.info(
+                    "Follow-up for %r skipped (no unambiguous followed company match).",
+                    analysis.get("organization"),
+                )
+                continue
+            source_link = build_source_link(item["chat_id"], item["id"])
+            try:
+                sent = await discord_bot.send_followup(
+                    analysis, company, source_link=source_link, posted_at=item["posted_at"]
+                )
+                if sent:
+                    logger.info("Follow-up sent for %s to its followers.", company["name"])
+                else:
+                    logger.info("Follow-up for %s skipped (no followers).", company["name"])
+            except Exception:
+                logger.exception("Discord follow-up send failed for %s", company["name"])
+            continue
+
         search_text = "\n".join(
             filter(None, [item["text"], item.get("local_text", ""), analysis.get("attachment_text", "")])
         )
+        application_link_text = "\n".join(filter(None, [
+            search_text,
+            analysis.get("survey_link", ""),
+            "\n".join(analysis.get("other_links") or []),
+        ]))
+        form_link = has_form_link(application_link_text)
+
+        if analysis.get("is_opportunity") and not form_link:
+            logger.info(
+                "Opportunity %s skipped (no URL matched the application-link requirement).",
+                item["id"],
+            )
+            continue
+
         mentions = []
         if MENTIONS_ENABLED and directory:
             mentions = await asyncio.to_thread(find_mentions, search_text, directory, MENTION_FUZZY_THRESHOLD)
             if mentions:
                 logger.info(f"Message {item['id']} mentions: {[m['name'] for m in mentions]}")    
-
-        form_link = has_form_link(analysis.get("survey_link", ""))
 
         if NOTIFICATION_MODE == "strict":
             if not mentions and not form_link:
@@ -176,11 +214,19 @@ async def flush_batch():
             logger.info(f"Message {item['id']} classified as opportunity: {analysis.get('title')!r}")
 
         source_link = build_source_link(item["chat_id"], item["id"])
-        sent = await asyncio.to_thread(send_notification, analysis, source_link, item["posted_at"], mentions)
-        if sent:
+        try:
+            if analysis.get("is_opportunity"):
+                await discord_bot.send_opportunity(
+                    analysis, item["id"], source_link=source_link, posted_at=item["posted_at"], mentions=mentions
+                )
+            else:
+                await discord_bot.send_mention_notification(
+                    analysis, source_link=source_link, posted_at=item["posted_at"], mentions=mentions
+                )
             logger.info(f"Discord notification sent for message {item['id']}.")
-        else:
+        except Exception:
             logger.error(f"Discord notification FAILED for message {item['id']}.")
+            logger.exception("Discord send failed")
 
 
 async def backfill_test(limit=10):
@@ -221,26 +267,43 @@ async def batch_flusher():
 async def main():
     validate_config()
     await client.start()
-
-    if "--test-backfill" in sys.argv:
-        limit = 10
-        if "--limit" in sys.argv:
-            limit = int(sys.argv[sys.argv.index("--limit") + 1])
-        await backfill_test(limit=limit)
-        await client.disconnect()
-        return
-
-    logger.info(
-        f"Listening for messages in group {TELEGRAM_GROUP_ID} "
-        f"(batch size={BATCH_SIZE}, max wait={BATCH_INTERVAL_SECONDS}s, "
-        f"mentions={'enabled' if MENTIONS_ENABLED else 'disabled'}, mode={NOTIFICATION_MODE})..."
-    )
-    asyncio.create_task(batch_flusher())
+    discord_task = asyncio.create_task(discord_bot.start(DISCORD_BOT_TOKEN))
+    ready_task = asyncio.create_task(discord_bot.wait_until_ready())
     try:
+        done, _pending_tasks = await asyncio.wait(
+            {discord_task, ready_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if discord_task in done:
+            await discord_task
+            raise RuntimeError("Discord bot stopped before becoming ready")
+        await ready_task
+
+        if "--test-backfill" in sys.argv:
+            limit = 10
+            if "--limit" in sys.argv:
+                limit = int(sys.argv[sys.argv.index("--limit") + 1])
+            await backfill_test(limit=limit)
+            await client.disconnect()
+            logger.info("Backfill complete. Discord bot remains online for button testing; press Ctrl+C to stop.")
+            await discord_task
+            return
+
+        logger.info(
+            f"Listening for messages in group {TELEGRAM_GROUP_ID} "
+            f"(batch size={BATCH_SIZE}, max wait={BATCH_INTERVAL_SECONDS}s, "
+            f"mentions={'enabled' if MENTIONS_ENABLED else 'disabled'}, mode={NOTIFICATION_MODE})..."
+        )
+        asyncio.create_task(batch_flusher())
         await client.run_until_disconnected()
     finally:
-        # flush anything left in the buffer on shutdown
+        if not ready_task.done():
+            ready_task.cancel()
+        await asyncio.gather(ready_task, return_exceptions=True)
+        if client.is_connected():
+            await client.disconnect()
         await flush_batch()
+        await discord_bot.close()
+        await discord_task
 
 
 if __name__ == "__main__":

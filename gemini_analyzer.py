@@ -1,11 +1,13 @@
 import json
 import logging
 import re
+import threading
+import time
 
 from google import genai
 from google.genai import types
 
-from config import GEMINI_API_KEY, GEMINI_MODEL
+from config import GEMINI_API_KEY, GEMINI_MODELS, GEMINI_RPM
 from file_extractor import classify_file, extract_text_from_docx, extract_text_from_plain, extract_text_from_xlsx
 
 logger = logging.getLogger(__name__)
@@ -13,9 +15,24 @@ logger = logging.getLogger(__name__)
 # New unified Google GenAI SDK client (replaces the deprecated google.generativeai package).
 client = genai.Client(api_key=GEMINI_API_KEY)
 
+_request_rate_lock = threading.Lock()
+_next_gemini_request_at = 0.0
+
+
+def _pace_gemini_request():
+    """Space Gemini API request starts to stay within the configured RPM."""
+    global _next_gemini_request_at
+    interval = 60.0 / GEMINI_RPM
+    with _request_rate_lock:
+        delay = _next_gemini_request_at - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        _next_gemini_request_at = time.monotonic() + interval
+
 _SCHEMA_BLOCK = """{
   "id": string,                  // must exactly match the message id given to you
   "is_opportunity": boolean,
+  "is_follow_up": boolean,       // true only for an update to an existing recruitment process
   "title": string,
   "organization": string,
   "summary": string,
@@ -33,14 +50,15 @@ _RULES = """Rules:
 - Mark "is_opportunity" true only for a new job/internship/hackathon/competition announcement \
 that clearly invites people to apply (for example, through a form/survey link, an email address, \
 or explicit application instructions).
-- Do not treat updates about an existing recruitment process as opportunities. Set "is_opportunity" \
-to false for shortlist or selection results, interview/test updates, reminders to check email or \
-join a group, and other follow-up messages, even when they include a deadline or action item.
+- For updates about a recruitment process already in progress (shortlist/selection results, \
+interview/test updates, reminders, next steps, or deadline changes), set "is_opportunity" false and \
+"is_follow_up" true. Populate "organization" only when the company is stated or clear, and summarize \
+the update. Do not treat these updates as new opportunities.
 - If the message is unrelated small talk, a question, a meme, or anything with no recruitment \
 process attached (new or ongoing), set "is_opportunity" to false and leave other fields as empty \
 defaults ("" or []).
-- For any message that is not a new application announcement, set "is_opportunity" to false and \
-leave all other fields at their empty defaults ("" or []).
+- For messages that are neither new announcements nor follow-ups, set both booleans false and leave \
+all other fields at their empty defaults ("" or []).
 - "due_date" should capture whatever deadline is given, even a same-day one (e.g. "EOD", "5:00 PM \
 today") -- normalize to YYYY-MM-DD only if the date is explicit and unambiguous, otherwise keep \
 the original wording.
@@ -56,9 +74,9 @@ SINGLE_SYSTEM_PROMPT = f"""You are an assistant that monitors a Telegram group c
 job seekers post internship / job / opportunity announcements, often containing an application \
 form link (e.g. forms.gle, forms.google.com, docs.google.com/forms, typeform, airtable, tally.so, \
 or a custom application URL) and requirements such as eligibility, skills, deadline, stipend, etc. \
-Classify only new announcements that invite people to apply. Do not classify follow-up messages \
-about recruitment processes already in progress, such as shortlist/selection results, reminders, \
-or next-step instructions.
+Classify new announcements that invite people to apply and identify follow-up messages about \
+recruitment processes already in progress, such as shortlist/selection results, reminders, or next-step \
+instructions. Follow-ups are not new opportunities.
 
 Respond with ONLY valid JSON (no markdown fences, no commentary) matching this schema exactly \
 (omit the "id" field):
@@ -70,9 +88,9 @@ BATCH_SYSTEM_PROMPT = f"""You are an assistant that monitors a Telegram group ch
 job seekers post internship / job / opportunity announcements, often containing an application \
 form link (e.g. forms.gle, forms.google.com, docs.google.com/forms, typeform, airtable, tally.so, \
 or a custom application URL) and requirements such as eligibility, skills, deadline, stipend, etc. \
-Classify only new announcements that invite people to apply. Do not classify follow-up messages \
-about recruitment processes already in progress, such as shortlist/selection results, reminders, \
-or next-step instructions.
+Classify new announcements that invite people to apply and identify follow-up messages about \
+recruitment processes already in progress, such as shortlist/selection results, reminders, or next-step \
+instructions. Follow-ups are not new opportunities.
 
 You will receive MULTIPLE Telegram messages in a single request. Each message is delimited by a \
 marker line exactly like:
@@ -90,6 +108,7 @@ The "id" field in each object MUST exactly match the id from that message's mark
 
 DEFAULT_RESULT = {
     "is_opportunity": False,
+    "is_follow_up": False,
     "title": "",
     "organization": "",
     "summary": "",
@@ -124,6 +143,7 @@ def build_attachment_parts(attachments):
 
         if kind == "gemini_native":
             try:
+                _pace_gemini_request()
                 parts.append(client.files.upload(file=path))
             except Exception as e:
                 logger.error(f"Failed to upload {path} to Gemini: {e}")
@@ -148,16 +168,55 @@ def build_attachment_parts(attachments):
     return parts, "\n".join(local_text_chunks)
 
 
+def _status_code(error):
+    for value in (
+        getattr(error, "code", None),
+        getattr(error, "status_code", None),
+        getattr(error, "status", None),
+        getattr(getattr(error, "response", None), "status_code", None),
+    ):
+        if value is not None:
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                if str(value).upper().endswith("503"):
+                    return 503
+    return 503 if re.search(r"\b503\b", str(error)) else None
+
+
 def _generate(system_prompt, content_parts):
-    """Shared call into the Gemini API, requesting JSON output directly."""
-    return client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=content_parts,
-        config=types.GenerateContentConfig(
-            system_instruction=system_prompt,
-            response_mime_type="application/json",
-        ),
-    )
+    """Try configured models in order and retry the chain after all return 503."""
+    delay = 5
+    while True:
+        for index, model in enumerate(GEMINI_MODELS):
+            try:
+                _pace_gemini_request()
+                response = client.models.generate_content(
+                    model=model,
+                    contents=content_parts,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_prompt,
+                        response_mime_type="application/json",
+                    ),
+                )
+                if index:
+                    logger.info("Gemini classification succeeded using fallback model %s", model)
+                return response
+            except Exception as error:
+                if _status_code(error) != 503:
+                    raise
+                if index + 1 < len(GEMINI_MODELS):
+                    logger.warning(
+                        "Gemini model %s returned 503; falling back to %s",
+                        model,
+                        GEMINI_MODELS[index + 1],
+                    )
+        logger.warning(
+            "All configured Gemini models returned 503; retrying model chain in %s seconds",
+            delay,
+        )
+        time.sleep(delay)
+        delay = min(delay * 2, 60)
 
 
 # Matches a backslash NOT followed by a character that's valid after "\" in JSON

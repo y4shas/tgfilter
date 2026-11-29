@@ -1,8 +1,9 @@
 # Telegram Job Opportunity Watcher
 
 Listens to a Telegram group chat, uses Gemini to detect and summarize job/internship/opportunity
-posts (including details buried in attached PDFs/images/docx files), and posts a formatted
-notification — with survey link, requirements, and due date — to a Discord channel via webhook.
+posts (including details buried in attached PDFs/images/docx files), and posts rich embed
+notifications through a Discord bot. Opportunity messages include Follow and Applied buttons;
+company follow-ups are delivered only to followers.
 Non-opportunity messages are silently ignored. Optionally, it cross-references a Notion database
 of members and @mentions anyone it fuzzy-matches in the message/attachments.
 
@@ -21,15 +22,18 @@ of members and @mentions anyone it fuzzy-matches in the message/attachments.
    - `BATCH_INTERVAL_SECONDS` has passed since the last flush (so a lone message during a quiet
      period doesn't sit around unanalyzed).
    One Gemini call analyzes the whole batch at once and returns a JSON array with one result per
-   message (matched back up by message id), each with `is_opportunity` plus, if true, title, org,
-   summary, requirements, survey/application link, other links, due date, stipend, location, and
+   message (matched back up by message id), each with `is_opportunity` and `is_follow_up` plus title,
+   org, summary, requirements, survey/application link, other links, due date, stipend, location, and
    a transcription of any image/PDF attachment text (`attachment_text`).
 5. For each message classified as an opportunity, if a Notion mention directory is configured
    (see below), its text + local attachment text + `attachment_text` is fuzzy-matched (via
    `rapidfuzz`) against every field of every row in your Notion database. Any matched member gets
    `<@discord_id>`-mentioned in the notification.
-6. Every message in the batch classified as an opportunity gets its own Discord notification via
-   `discord_notifier.py`; the rest are silently skipped.
+6. New opportunities are posted using the original embed layout with Follow and Applied buttons.
+   Recruitment follow-ups use the same embed layout and are sent only when the company has
+   followers; those followers are mentioned and the message includes an Unfollow button.
+   Classified opportunities are sent only when the message, extracted text, or Gemini links contain
+   a URL matching the application-link pattern in `main.py`.
 7. On shutdown (Ctrl+C), whatever's left in the buffer is flushed before exiting.
 
 ## Setup
@@ -46,7 +50,24 @@ Fill in `.env`:
   your phone number when prompted, and copy the ID of the target group from the printed list
   (supergroup IDs look like `-1001234567890`).
 - **GEMINI_API_KEY** — from https://aistudio.google.com/apikey
-- **DISCORD_WEBHOOK_URL** — Discord: Server Settings → Integrations → Webhooks → New Webhook → Copy URL
+- **GEMINI_MODELS** — optional JSON array of model IDs in priority order, for example
+  `GEMINI_MODELS=["model-1","model-2"]`. A 503 advances to the next model; if all return 503,
+  the bot waits and retries from the first model. If unset, `GEMINI_MODEL` is used.
+- **GEMINI_RPM** — maximum Gemini API request starts per minute; defaults to `15` and applies to
+  live processing and backfill, including file uploads and classification calls.
+- **DISCORD_BOT_TOKEN** — create a bot in the Discord Developer Portal and copy its token.
+- **DISCORD_CHANNEL_ID** — enable Developer Mode in Discord, then copy the target channel ID.
+
+Invite the bot to your server with permission to view the target channel, send messages, embed links,
+and use message components. The bot needs no privileged gateway intents.
+Follow state is stored in SQLite at `FOLLOWER_DB_PATH` (defaults to `follower_state.sqlite3`); keep
+that file persistent across restarts.
+
+On an opportunity, **Follow** subscribes the clicker to follow-ups for that company and returns a
+private **Unfollow** button. **Applied** also subscribes the clicker, edits the original message to
+list who applied, and returns a private undo button that removes the application and company follow.
+These private controls expire after 15 minutes. Follow-ups with no clear match to a followed company
+are silently skipped.
 
 ### Optional: @mention people from a Notion database
 
@@ -85,9 +106,10 @@ bash run.sh foreground  # run attached for the initial Telegram login
 
 The script runs detached by default and prints the container name for `docker logs -f`.
 Use `foreground` for the initial Telegram login if no session exists yet. The Telegram session is
-kept in a Docker volume across container runs. The script passes `.env` to the container at
-runtime, so changes to environment settings take effect on the next run. `.env` files are
-excluded from the Docker build context.
+kept in a Docker volume across container runs. Follower state is stored in a separate persistent
+Docker volume named `tg-state`. The
+script passes `.env` to the container at runtime, so changes to environment settings take effect on
+the next run. `.env` files are excluded from the Docker build context.
 
 On first run Telethon will prompt for your phone number + login code (and 2FA password if set)
 to create a local session file (`job_opportunities_session.session`). Subsequent runs reuse it
@@ -104,8 +126,9 @@ python main.py --test-backfill --limit 25    # last 25 messages
 ```
 
 This exercises the full pipeline (attachment download → Gemini batch analysis → Discord
-notifications for anything classified as an opportunity) and exits -- it doesn't start the live
-listener.
+notifications for anything classified as an opportunity) without starting the live Telegram listener.
+Backfill spaces Gemini requests according to `GEMINI_RPM`. After backfill, the Discord bot stays
+online so you can click Follow and Applied; press Ctrl+C to stop.
 
 ## Notes / things to tune
 

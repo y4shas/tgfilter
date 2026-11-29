@@ -52,7 +52,7 @@ SESSION_NAME="${SESSION_NAME%\'}"
 SESSION_NAME="${SESSION_NAME#\'}"
 [[ -n "$SESSION_NAME" ]] || SESSION_NAME="job_opportunities_session"
 
-RUN_ARGS=(--name "$CONTAINER_NAME" --env-file "$ENV_FILE" -e TELEGRAM_SESSION_DIR=/data)
+RUN_ARGS=(--name "$CONTAINER_NAME" --env-file "$ENV_FILE" -e TELEGRAM_SESSION_DIR=/data -e FOLLOWER_DB_PATH=/state/follower_state.sqlite3 -v tg-state:/state)
 LOCAL_SESSION="$SCRIPT_DIR/$SESSION_NAME.session"
 if [[ "$SESSION_NAME" != */* && -f "$LOCAL_SESSION" ]]; then
   RUN_ARGS+=(-v "$LOCAL_SESSION:/data/$SESSION_NAME.session")

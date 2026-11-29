@@ -2,7 +2,7 @@ import logging
 import re
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, time as time_of_day, timedelta, timezone
 
 import discord
 
@@ -12,6 +12,7 @@ logger = logging.getLogger(__name__)
 
 MAX_FIELD_LEN = 1024
 MAX_DESC_LEN = 4096
+DEADLINE_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
 
 def _clean(value):
     return re.sub(r"\s+", " ", str(value or "")).strip()
@@ -27,6 +28,33 @@ def _truncate(value, limit):
     return value if len(value) <= limit else value[: limit - 3] + "..."
 
 
+def _deadline_value(analysis):
+    due_datetime = str(analysis.get("due_datetime") or "").strip()
+    due_date = str(analysis.get("due_date") or "").strip()
+    parsed = None
+    if due_datetime:
+        try:
+            if len(due_datetime) == 10:
+                parsed_date = date.fromisoformat(due_datetime)
+                parsed = datetime.combine(parsed_date, time_of_day(23, 59, 59), DEADLINE_TIMEZONE)
+            else:
+                parsed = datetime.fromisoformat(due_datetime.replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=DEADLINE_TIMEZONE)
+        except ValueError:
+            parsed = None
+    if parsed is None and due_date:
+        try:
+            parsed_date = date.fromisoformat(due_date)
+            parsed = datetime.combine(parsed_date, time_of_day(23, 59, 59), DEADLINE_TIMEZONE)
+        except ValueError:
+            pass
+    if parsed is not None:
+        timestamp = int(parsed.timestamp())
+        return f"<t:{timestamp}:F> · <t:{timestamp}:R>"
+    return due_date or "Not specified"
+
+
 def build_embed(analysis, source_link=None, posted_at=None, mentions=None):
     """Build the same rich embed layout used by the original Discord webhook."""
     mentions = mentions or []
@@ -40,7 +68,7 @@ def build_embed(analysis, source_link=None, posted_at=None, mentions=None):
     if analysis.get("stipend_or_pay"):
         fields.append(("Stipend / Pay", _truncate(analysis["stipend_or_pay"], MAX_FIELD_LEN), True))
 
-    fields.append(("⏰ Due Date", _truncate(analysis.get("due_date") or "Not specified", MAX_FIELD_LEN), True))
+    fields.append(("⏰ Due Date", _truncate(_deadline_value(analysis), MAX_FIELD_LEN), True))
     requirements = analysis.get("requirements") or []
     if requirements:
         req_text = "\n".join(f"• {req}" for req in requirements)

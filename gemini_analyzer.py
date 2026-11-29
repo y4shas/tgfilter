@@ -3,6 +3,7 @@ import logging
 import re
 import threading
 import time
+from datetime import timedelta, timezone
 
 from google import genai
 from google.genai import types
@@ -11,6 +12,7 @@ from config import GEMINI_API_KEY, GEMINI_MODELS, GEMINI_RPM
 from file_extractor import classify_file, extract_text_from_docx, extract_text_from_plain, extract_text_from_xlsx
 
 logger = logging.getLogger(__name__)
+SOURCE_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
 
 # New unified Google GenAI SDK client (replaces the deprecated google.generativeai package).
 client = genai.Client(api_key=GEMINI_API_KEY)
@@ -39,7 +41,8 @@ _SCHEMA_BLOCK = """{
   "requirements": [string],
   "survey_link": string,
   "other_links": [string],
-  "due_date": string,
+  "due_date": string,             // normalized deadline text, preserving any stated time
+  "due_datetime": string,         // ISO 8601 with UTC offset, or "" if no deadline can be resolved
   "stipend_or_pay": string,
   "location": string,
   "attachment_text": string,     // verbatim/near-verbatim text visible in any attached image or PDF for this message ("" if no such attachment or no readable text)
@@ -59,9 +62,13 @@ process attached (new or ongoing), set "is_opportunity" to false and leave other
 defaults ("" or []).
 - For messages that are neither new announcements nor follow-ups, set both booleans false and leave \
 all other fields at their empty defaults ("" or []).
-- "due_date" should capture whatever deadline is given, even a same-day one (e.g. "EOD", "5:00 PM \
-today") -- normalize to YYYY-MM-DD only if the date is explicit and unambiguous, otherwise keep \
-the original wording.
+- Preserve deadline clock times in "due_date"; do not reduce a date-and-time deadline to a date only.
+- Resolve relative date words such as today, tomorrow, and weekdays against the source timestamp \
+provided for that specific message, using Asia/Kolkata. Never use the current system date.
+- Set "due_datetime" to a normalized ISO 8601 date/time with its UTC offset whenever the deadline \
+can be resolved. If a clock time is given without a timezone, assume Asia/Kolkata (+05:30). If only \
+a calendar date is given, use 23:59:59 Asia/Kolkata as the end-of-day deadline. Leave "due_datetime" \
+empty only when the deadline cannot be resolved to a date.
 - Do not invent information that is not present in that message's text or attached file content.
 - For "attachment_text": if the message has an image or PDF attachment, transcribe the visible/readable \
 text from it as faithfully as you can (this is used for downstream name/contact matching, not display, \
@@ -95,8 +102,9 @@ instructions. Follow-ups are not new opportunities.
 You will receive MULTIPLE Telegram messages in a single request. Each message is delimited by a \
 marker line exactly like:
 === MESSAGE id=<ID> ===
-followed by that message's text, and then any attached file content belonging to that specific \
-message (still before the next "=== MESSAGE id=..." marker).
+followed by a source timestamp in Asia/Kolkata, then that message's text and any attached file \
+content belonging to that specific message (still before the next "=== MESSAGE id=..." marker). \
+Treat the timestamp as metadata, not as part of the Telegram message text.
 
 Analyze each message independently and respond with ONLY a valid JSON array (no markdown fences, \
 no commentary), containing exactly one object per message, in any order, each matching this schema:
@@ -116,6 +124,7 @@ DEFAULT_RESULT = {
     "survey_link": "",
     "other_links": [],
     "due_date": "",
+    "due_datetime": "",
     "stipend_or_pay": "",
     "location": "",
     "attachment_text": "",
@@ -219,6 +228,15 @@ def _generate(system_prompt, content_parts):
         delay = min(delay * 2, 60)
 
 
+def _source_timestamp_text(value):
+    if value is None:
+        return "Source timestamp unavailable"
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    local_time = value.astimezone(SOURCE_TIMEZONE)
+    return f"Source timestamp in Asia/Kolkata: {local_time.isoformat()}"
+
+
 # Matches a backslash NOT followed by a character that's valid after "\" in JSON
 # (", \, /, b, f, n, r, t, u). Gemini occasionally emits a literal stray backslash inside a
 # string value -- most often in "attachment_text" (OCR'd dates like "31\08\2026", file paths,
@@ -239,10 +257,13 @@ def _parse_json(raw: str):
         return json.loads(fixed)  # let this raise if still broken -- caller logs + falls back
 
 
-def analyze_message(message_text: str, attachments=None) -> dict:
+def analyze_message(message_text: str, attachments=None, source_posted_at=None) -> dict:
     """Single-message analysis (kept around for testing / very low-traffic setups)."""
     attachments = attachments or []
-    content_parts = [f"Telegram message text:\n{message_text or '(empty message, see attachments)'}"]
+    content_parts = [
+        f"{_source_timestamp_text(source_posted_at)}\n"
+        f"Telegram message text:\n{message_text or '(empty message, see attachments)'}"
+    ]
     parts, _local_text = build_attachment_parts(attachments)
     content_parts.extend(parts)
 
@@ -279,7 +300,9 @@ def analyze_batch(items) -> dict:
     content_parts = []
     for item in items:
         content_parts.append(
-            f"=== MESSAGE id={item['id']} ===\n{item['text'] or '(empty message, see attachments)'}"
+            f"=== MESSAGE id={item['id']} ===\n"
+            f"{_source_timestamp_text(item.get('posted_at'))}\n"
+            f"{item['text'] or '(empty message, see attachments)'}"
         )
         content_parts.extend(item.get("parts", []))
 

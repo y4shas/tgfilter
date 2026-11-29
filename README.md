@@ -141,8 +141,10 @@ online so you can click Follow and Applied; press Ctrl+C to stop.
   Google Form links (forms.gle etc.) are detected from the message/file text itself, not by
   visiting the link — Gemini isn't browsing the actual form.
   is
-- **Due dates**: Gemini is asked to normalize to `YYYY-MM-DD` when it can infer the year/month,
-  otherwise it keeps the original wording (e.g. "this Friday") — treat these as best-effort.
+- **Due dates**: Gemini resolves relative wording such as "today" against the Telegram source
+  message timestamp in Asia/Kolkata and preserves explicit deadline times. Date-only deadlines are
+  treated as end of day in Asia/Kolkata. Resolved deadlines display in Discord's local time with
+  a relative countdown.
 - **Batching**: tune `BATCH_SIZE` and `BATCH_INTERVAL_SECONDS` in `.env` to trade off latency vs.
   Gemini call volume. Small group / want near-instant notifications: `BATCH_SIZE=1`. High-traffic
   group: raise `BATCH_SIZE` and/or `BATCH_INTERVAL_SECONDS` to batch more messages per call.

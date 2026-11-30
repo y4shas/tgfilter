@@ -107,7 +107,11 @@ def _mention_payload(mentions):
         if str(member.get("discord_id", "")).isdigit()
     ))
     content = " ".join(f"<@{user_id}>" for user_id in ids) or None
-    allowed_mentions = discord.AllowedMentions(users=ids, roles=False, everyone=False)
+    allowed_mentions = discord.AllowedMentions(
+        users=[discord.Object(id=user_id) for user_id in ids],
+        roles=False,
+        everyone=False,
+    )
     return content, allowed_mentions, ids
 
 
@@ -490,18 +494,24 @@ class DiscordNotifier(discord.Client):
             allowed_mentions=allowed_mentions,
         )
 
-    async def send_followup(self, analysis, company, source_link=None, posted_at=None):
+    async def send_followup(self, analysis, company, source_link=None, posted_at=None, mentions=None):
         followers = self.store.get_followers(company["id"])
-        if not followers:
+        recipients = {}
+        for row in followers:
+            user_id = str(row.get("user_id", ""))
+            if user_id:
+                recipients[user_id] = {"name": row.get("display_name", ""), "discord_id": user_id}
+        for member in mentions or []:
+            user_id = str(member.get("discord_id", ""))
+            if user_id:
+                recipients[user_id] = {"name": member.get("name", ""), "discord_id": user_id}
+        if not recipients:
             return None
         followup_analysis = dict(analysis)
         followup_analysis["title"] = f"Follow-up: {_clean(analysis.get('title')) or company['name']}"
-        mentions = [
-            {"name": row["display_name"], "discord_id": row["user_id"]}
-            for row in followers
-        ]
-        embed = build_embed(followup_analysis, source_link=source_link, posted_at=posted_at, mentions=mentions)
-        content, allowed_mentions, _user_ids = _mention_payload(mentions)
+        recipients = list(recipients.values())
+        embed = build_embed(followup_analysis, source_link=source_link, posted_at=posted_at, mentions=recipients)
+        content, allowed_mentions, _user_ids = _mention_payload(recipients)
         return await (await self._channel()).send(
             content,
             embed=embed,

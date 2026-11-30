@@ -150,6 +150,14 @@ async def flush_batch():
 
     for item in batch:
         analysis = results.get(item["id"], DEFAULT_RESULT)
+        search_text = "\n".join(
+            filter(None, [item["text"], item.get("local_text", ""), analysis.get("attachment_text", "")])
+        )
+        mentions = []
+        if MENTIONS_ENABLED and directory:
+            mentions = await asyncio.to_thread(find_mentions, search_text, directory, MENTION_FUZZY_THRESHOLD)
+            if mentions:
+                logger.info(f"Message {item['id']} mentions: {[m['name'] for m in mentions]}")
 
         if analysis.get("is_follow_up"):
             company = await asyncio.to_thread(
@@ -160,23 +168,37 @@ async def flush_batch():
                     "Follow-up for %r skipped (no unambiguous followed company match).",
                     analysis.get("organization"),
                 )
+                if mentions:
+                    mention_analysis = dict(analysis)
+                    mention_analysis["title"] = "Mentioned in follow-up"
+                    try:
+                        await discord_bot.send_mention_notification(
+                            mention_analysis,
+                            source_link=build_source_link(item["chat_id"], item["id"]),
+                            posted_at=item["posted_at"],
+                            mentions=mentions,
+                        )
+                        logger.info(f"Follow-up mention notification sent for message {item['id']}.")
+                    except Exception:
+                        logger.exception("Discord follow-up mention send failed for message %s", item["id"])
                 continue
             source_link = build_source_link(item["chat_id"], item["id"])
             try:
                 sent = await discord_bot.send_followup(
-                    analysis, company, source_link=source_link, posted_at=item["posted_at"]
+                    analysis,
+                    company,
+                    source_link=source_link,
+                    posted_at=item["posted_at"],
+                    mentions=mentions,
                 )
                 if sent:
-                    logger.info("Follow-up sent for %s to its followers.", company["name"])
+                    logger.info("Follow-up sent for %s to followers and mentioned members.", company["name"])
                 else:
-                    logger.info("Follow-up for %s skipped (no followers).", company["name"])
+                    logger.info("Follow-up for %s skipped (no followers or recognized mentions).", company["name"])
             except Exception:
                 logger.exception("Discord follow-up send failed for %s", company["name"])
             continue
 
-        search_text = "\n".join(
-            filter(None, [item["text"], item.get("local_text", ""), analysis.get("attachment_text", "")])
-        )
         application_link_text = "\n".join(filter(None, [
             search_text,
             analysis.get("survey_link", ""),
@@ -190,12 +212,6 @@ async def flush_batch():
                 item["id"],
             )
             continue
-
-        mentions = []
-        if MENTIONS_ENABLED and directory:
-            mentions = await asyncio.to_thread(find_mentions, search_text, directory, MENTION_FUZZY_THRESHOLD)
-            if mentions:
-                logger.info(f"Message {item['id']} mentions: {[m['name'] for m in mentions]}")    
 
         if NOTIFICATION_MODE == "strict":
             if not mentions and not form_link:

@@ -55,9 +55,10 @@ def _deadline_value(analysis):
     return due_date or "Not specified"
 
 
-def build_embed(analysis, source_link=None, posted_at=None, mentions=None):
+def build_embed(analysis, source_link=None, posted_at=None, mentions=None, followers=None):
     """Build the same rich embed layout used by the original Discord webhook."""
     mentions = mentions or []
+    followers = followers or []
     fields = []
     color = 0x2ECC71
 
@@ -85,6 +86,13 @@ def build_embed(analysis, source_link=None, posted_at=None, mentions=None):
             name for member in mentions if (name := _clean(member.get("name")))
         )
         fields.append(("🔔 Mentioned", _truncate(names, MAX_FIELD_LEN), False))
+    follower_tags = ", ".join(
+        f"<@{user_id}>"
+        for follower in followers
+        if (user_id := str(follower.get("user_id", ""))).isdigit()
+    )
+    if follower_tags:
+        fields.append(("Followers", _truncate(follower_tags, MAX_FIELD_LEN), False))
     if source_link:
         fields.append(("Source Message", _truncate(source_link, MAX_FIELD_LEN), False))
 
@@ -510,7 +518,13 @@ class DiscordNotifier(discord.Client):
         followup_analysis = dict(analysis)
         followup_analysis["title"] = f"Follow-up: {_clean(analysis.get('title')) or company['name']}"
         recipients = list(recipients.values())
-        embed = build_embed(followup_analysis, source_link=source_link, posted_at=posted_at, mentions=mentions)
+        embed = build_embed(
+            followup_analysis,
+            source_link=source_link,
+            posted_at=posted_at,
+            mentions=mentions,
+            followers=followers,
+        )
         content, allowed_mentions, _user_ids = _mention_payload(recipients)
         return await (await self._channel()).send(
             content,

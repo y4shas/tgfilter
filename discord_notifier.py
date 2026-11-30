@@ -510,7 +510,7 @@ class DiscordNotifier(discord.Client):
         followup_analysis = dict(analysis)
         followup_analysis["title"] = f"Follow-up: {_clean(analysis.get('title')) or company['name']}"
         recipients = list(recipients.values())
-        embed = build_embed(followup_analysis, source_link=source_link, posted_at=posted_at, mentions=recipients)
+        embed = build_embed(followup_analysis, source_link=source_link, posted_at=posted_at, mentions=mentions)
         content, allowed_mentions, _user_ids = _mention_payload(recipients)
         return await (await self._channel()).send(
             content,

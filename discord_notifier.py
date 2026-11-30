@@ -529,6 +529,7 @@ class DiscordNotifier(discord.Client):
         return await (await self._channel()).send(
             content,
             embed=embed,
+            view=FollowupView(self, company["id"]),
             allowed_mentions=allowed_mentions,
         )
 

@@ -81,10 +81,10 @@ def build_embed(analysis, source_link=None, posted_at=None, mentions=None):
         fields.append(("Other Links", _truncate("\n".join(other_links), MAX_FIELD_LEN), False))
     if mentions:
         color = 0xE67E22
-        tags = ", ".join(
-            f"<@{member['discord_id']}>" for member in mentions if member.get("discord_id")
+        names = ", ".join(
+            name for member in mentions if (name := _clean(member.get("name")))
         )
-        fields.append(("🔔 Mentioned", _truncate(tags, MAX_FIELD_LEN), False))
+        fields.append(("🔔 Mentioned", _truncate(names, MAX_FIELD_LEN), False))
     if source_link:
         fields.append(("Source Message", _truncate(source_link, MAX_FIELD_LEN), False))
 
